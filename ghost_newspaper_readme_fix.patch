@@ -1,0 +1,95 @@
+diff --git a/README.md b/README.md
+index e7d038c..cdd4f23 100644
+--- a/README.md
++++ b/README.md
+@@ -32,7 +32,8 @@ Ghost CMS ──→ Webhook ──→ Vercel ISR Cache Purge
+ │   ├── getIssue.ts                         # issues.json  Ghost データのマージ
+ │   ├── getIssue.test.ts
+ │   ├── ghostClient.ts                      # Ghost Content API クライアント
+-│   └── ghostClient.test.ts
++│   ├── ghostClient.test.ts
++│   └── mockGhostClient.ts                  # モック用 Ghost クライアント（MOCK_GHOST=true 時）
+ ├── server/
+ │   ├── utils/
+ │   │   ├── cache.ts                        # ISR キャッシュ無効化ユーティリティ
+@@ -41,13 +42,16 @@ Ghost CMS ──→ Webhook ──→ Vercel ISR Cache Purge
+ │   │   ├── issue/
+ │   │   │   └── [id].get.ts                # 号取得エンドポイント
+ │   │   ├── webhook/
+-│   │   │   └── ghost.post.ts             # Ghost Webhook ハンドラ
++│   │   │   ├── ghost.post.ts             # Ghost Webhook ハンドラ
++│   │   │   └── ghost.post.test.ts
+ │   │   └── debug/
+ │   │       ├── cache-keys.get.ts          # デバッグ: storage キー一覧
+ │   │       └── webhook-echo.post.ts       # デバッグ: Webhook ペイロード確認
+-│   └── lib/
+-│       └── ghostClient.ts                  # Ghost API クライアント（server 用）
++├── data/
++│   └── issues/
++│       └── 2026-08.json                    # 号データのサンプル
+ ├── pages/
++│   ├── index.vue                           # トップページ（号へのリンク）
+ │   └── issue/
+ │       └── [id].vue                        # 号ページ（面一覧）
+ └── components/
+@@ -110,6 +114,8 @@ SITE_NAME=Ghost Newspaper
+ - `GHOST_URL`: Ghost インスタンスの URL
+ - `GHOST_CONTENT_API_KEY`: Ghost Admin → Integrations → Custom Integration で取得
+ - `GHOST_WEBHOOK_SECRET`: Webhook の署名検証に使用（任意）
++- `DEBUG_WEBHOOK_PAYLOAD`: `true` で Webhook ペイロードをログ出力する（`.env.example` 参照、本番では `false` 推奨）
++- `MOCK_GHOST`: `true` で Ghost に接続せず、モックデータ（`lib/mockGhostClient.ts`）で号ページを確認できる。紙面構成やレイアウトの動作確認用
+ 
+ ### 3. 号データの配置
+ 
+@@ -120,21 +126,25 @@ cp your-issue.json data/issues/2026-08.json
+ 
+ ## テスト
+ 
++前提: `npm install` 済みであること。`tsconfig.json` が生成物 `.nuxt/tsconfig.json` を参照するため、`npm install` の postinstall（`nuxt prepare`）が完了していない状態ではテストが実行できない。
++
+ ```bash
+ # 全テスト実行
+ npx vitest run
+ 
+-# ォッチモード
++# ウォッチモード
+ npx vitest
+ ```
+ 
+ テスト対象：
+ 
+-- `lib/validateIssue.test.ts` — issues.json スキーマ検証（21 件）
+-- `lib/getIssue.test.ts` — マージロジック（13 件）
+-- `lib/ghostClient.test.ts` — Ghost API クライアント（7 件）
+-- `server/utils/cache.test.ts` — ISR キャッシュ無効化（9 件）
+-- `server/api/webhook/ghost.post.test.ts` — Webhook ハンドラ（16 件）
++- `lib/validateIssue.test.ts` — issues.json スキーマ検証（26 件）
++- `lib/getIssue.test.ts` — マージロジック（14 件）
++- `lib/ghostClient.test.ts` — Ghost API クライアント（6 件）
++- `server/utils/cache.test.ts` — ISR キャッシュ無効化（12 件）
++- `server/api/webhook/ghost.post.test.ts` — Webhook ハンドラ（17 件）
++
++合計 75 件（2026-11-27 実測、`npx vitest run` で全合格）
+ 
+ ## 開発サーバー
+ 
+@@ -202,8 +212,9 @@ Ghost からテスト Webhook を `https://your-domain/api/debug/webhook-echo` 
+ 
+ - [x] `types/issue.ts` — 型定義（ArticleItem / FutureItem 分離）
+ - [x] `lib/validateIssue.ts` — スキーマ検証 + テスト一式
+-- [x] `lib/getIssue.ts` — マージロジック（slug 重複排除・順序維・欠損記事は警告ログのみ）+ テスト一式
++- [x] `lib/getIssue.ts` — マージロジック（slug 重複排除・順序維持・欠損記事は警告ログのみ）+ テスト一式
+ - [x] `lib/ghostClient.ts` — Ghost Content API 接続アダプター + テスト一式
++- [x] `lib/mockGhostClient.ts` — モック用クライアント（`MOCK_GHOST=true` で Ghost 未接続でも号ページを確認可能）
+ - [x] `server/api/issue/[id].get.ts` — Nuxt server API（YYYY-MM 形式検証、404/500/400 切り分け）
+ - [x] `nuxt.config.ts` — ISR/routeRules 設定
+ - [x] `server/utils/cache.ts` — ISR キャッシュ無効化ユーティリティ
+@@ -216,7 +227,7 @@ Ghost からテスト Webhook を `https://your-domain/api/debug/webhook-echo` 
+ ## 先送り事項
+ 
+ - Ghost filter URL の長さ制限対応（記事数が大幅に増えた場合の slug チャンク分割）
+-  → Phase 1 の規模（1 号あたり 10〜30 記事度）では対応不要と判断
++  → Phase 1 の規模（1 号あたり 10〜30 記事程度）では対応不要と判断
+ - `ad` / `index` タイプの描画実装 → Phase 2 以降
+ 
+ ## 設計の要点
