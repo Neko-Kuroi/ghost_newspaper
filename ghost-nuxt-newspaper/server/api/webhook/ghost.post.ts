@@ -13,7 +13,7 @@ import { useRuntimeConfig } from '#imports'
  * GhostのWebhook署名ヘッダー形式:
  *   x-ghost-signature: sha256=<hex_hmac_sha256>, t=<unix_timestamp>
  *
- * 署名対象は生のリクエストボディ(JSON文字列そのもの)。
+ * 署名対象は「生のリクエストボディ + t の値」(詳細は verifyGhostSignature)。
  */
 
 // デバッグモード: 受信したペイロードをそのままログ出力する
@@ -117,24 +117,46 @@ export function extractPostPayload(bodyObj: Record<string, unknown>): { slug?: s
   return null
 }
 
+/** タイムスタンプの許容範囲(ミリ秒)。これより古い/新しいリクエストは拒否する */
+export const SIGNATURE_TOLERANCE_MS = 5 * 60 * 1000
+
 /**
  * GhostのWebhook署名を検証する
  *
- * @param rawBody     - 生のリクエストボディ(JSON文字列)
- * @param header      - x-ghost-signature ヘッダーの値
- * @param secret      - Webhookシークレット
- * @returns 署名が正しければ true
+ * Ghostの現行方式:
+ *   ヘッダー: x-ghost-signature: sha256=<hex>, t=<unix時刻ミリ秒>
+ *   署名対象: 生のボディ + t の文字列(連結)
+ *   署名:     HMAC-SHA256(secret, rawBody + t) の16進数
+ *
+ * リプレイ対策として、t が現在時刻から5分以内であることも確認する。
+ *
+ * @param rawBody - 生のリクエストボディ(JSON文字列)
+ * @param header  - x-ghost-signature ヘッダーの値
+ * @param secret  - Webhookシークレット
+ * @param now     - 現在時刻(ミリ秒)。テスト用。省略時は Date.now()
+ * @returns 署名が正しく、かつ新しければ true
  */
-export function verifyGhostSignature(rawBody: string, header: string, secret: string): boolean {
-  // 形式: "sha256=<hex>, t=<timestamp>"
+export function verifyGhostSignature(
+  rawBody: string,
+  header: string,
+  secret: string,
+  now: number = Date.now()
+): boolean {
   const parts = header.split(',').map((s) => s.trim())
   const hashPart = parts.find((p) => p.startsWith('sha256='))
-  if (!hashPart) return false
+  const timePart = parts.find((p) => p.startsWith('t='))
+  if (!hashPart || !timePart) return false
 
   const expectedHash = hashPart.slice('sha256='.length)
-  if (!expectedHash) return false
+  const timestamp = timePart.slice('t='.length)
+  if (!expectedHash || !/^\d+$/.test(timestamp)) return false
 
-  const computed = createHmac('sha256', secret).update(rawBody).digest('hex')
+  // 鮮度チェック(古すぎ・未来すぎを拒否)
+  if (Math.abs(now - Number(timestamp)) > SIGNATURE_TOLERANCE_MS) return false
+
+  const computed = createHmac('sha256', secret)
+    .update(rawBody + timestamp)
+    .digest('hex')
 
   const a = Buffer.from(expectedHash)
   const b = Buffer.from(computed)

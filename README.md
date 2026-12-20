@@ -190,6 +190,12 @@ Ghost Admin → Integrations → Custom Integration → Webhooks で以下を設
 
 Webhook の署名検証を有効にする場合は `GHOST_WEBHOOK_SECRET` を設定してください。
 
+署名の方式（Ghost の現行方式）:
+
+- 署名は `x-ghost-signature` ヘッダーで送られる（形式: `sha256=<hex>, t=<unix時刻ミリ秒>`）
+- 署名対象は「生のリクエストボディ + t の文字列」で、検証は HMAC-SHA256（キー: `GHOST_WEBHOOK_SECRET`）で行う
+- リプレイ対策として、t が現在時刻から 5 分以内のリクエストだけを受け付ける
+
 ## デバッグ
 
 ### ISR キャッシュキー形式の確認
@@ -229,6 +235,13 @@ Ghost からテスト Webhook を `https://your-domain/api/debug/webhook-echo` �
 - Ghost filter URL の長さ制限対応（記事数が大幅に増えた場合の slug チャンク分割）
   → Phase 1 の規模（1 号あたり 10〜30 記事程度）では対応不要と判断
 - `ad` / `index` タイプの描画実装 → Phase 2 以降
+
+## 既知の制約
+
+- 記事ページはキャッシュしていない。Ghost への問い合わせが増えたら ISR を検討する。
+- そのとき、purge の対象に記事を足すかどうかも決める。
+- 記事本文は Ghost の HTML をそのまま描画している（`v-html`）。編集者のみが書く前提であり、外部の寄稿者を受け入れる前にサニタイズが必要。
+- Ghost への問い合わせには時間制限を設けていない。Ghost が応答しなくなると、記事 API がぶら下がったままになる。ISR を足すときに、あわせて時間制限も足すのがよい。
 
 ## 設計の要点
 

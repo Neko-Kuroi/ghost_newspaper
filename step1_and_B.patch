@@ -1,0 +1,453 @@
+diff --git a/ghost-nuxt-newspaper/lib/getArticle.test.ts b/ghost-nuxt-newspaper/lib/getArticle.test.ts
+new file mode 100644
+index 0000000..a3f436e
+--- /dev/null
++++ b/ghost-nuxt-newspaper/lib/getArticle.test.ts
+@@ -0,0 +1,83 @@
++import { describe, it, expect, vi } from 'vitest'
++import {
++  getArticle,
++  isValidArticleSlug,
++  ArticleSlugError,
++  ArticleNotFoundError
++} from './getArticle'
++import type { GhostClient } from './getIssue'
++import type { GhostPost } from '../types/issue'
++
++function post(slug: string): GhostPost {
++  return { slug, title: `T-${slug}`, html: '<p>x</p>', published_at: '2026-08-01T00:00:00Z' }
++}
++
++function clientReturning(posts: GhostPost[]): GhostClient & { calls: string[][] } {
++  const calls: string[][] = []
++  return {
++    calls,
++    async getPostsBySlugs(slugs) {
++      calls.push(slugs)
++      return posts
++    }
++  }
++}
++
++describe('isValidArticleSlug', () => {
++  it.each(['hello-ghost', 'a', 'post_1', '2026-08-news', 'こんにちは-ghost'])(
++    '%s を許可する',
++    (s) => expect(isValidArticleSlug(s)).toBe(true)
++  )
++
++  it.each([
++    '',
++    'a,b', // NQL の区切り
++    'a]b',
++    '[a',
++    'a:b',
++    'a+b',
++    "a'b",
++    'a b',
++    'a/b',
++    '../x',
++    'x'.repeat(192)
++  ])('%j を拒否する', (s) => expect(isValidArticleSlug(s)).toBe(false))
++})
++
++describe('getArticle', () => {
++  it('該当する記事を返し、Ghost には slug 1 件だけ問い合わせる', async () => {
++    const ghost = clientReturning([post('hello-ghost')])
++    const result = await getArticle('hello-ghost', ghost)
++    expect(result.slug).toBe('hello-ghost')
++    expect(ghost.calls).toEqual([['hello-ghost']])
++  })
++
++  it('Ghost が空配列を返したら ArticleNotFoundError', async () => {
++    await expect(getArticle('nothing', clientReturning([]))).rejects.toBeInstanceOf(
++      ArticleNotFoundError
++    )
++  })
++
++  it('別の slug の記事しか返らなければ ArticleNotFoundError', async () => {
++    await expect(
++      getArticle('wanted', clientReturning([post('other')]))
++    ).rejects.toBeInstanceOf(ArticleNotFoundError)
++  })
++
++  it('不正な slug は Ghost に問い合わせず ArticleSlugError', async () => {
++    const spy = vi.fn()
++    const ghost: GhostClient = { getPostsBySlugs: spy }
++    await expect(getArticle('a,b', ghost)).rejects.toBeInstanceOf(ArticleSlugError)
++    expect(spy).not.toHaveBeenCalled()
++  })
++
++  it('Ghost 側の例外はそのまま投げる(404 や 400 に化けさせない)', async () => {
++    const boom = new Error('Ghost down')
++    const ghost: GhostClient = {
++      async getPostsBySlugs() {
++        throw boom
++      }
++    }
++    await expect(getArticle('x', ghost)).rejects.toBe(boom)
++  })
++})
+diff --git a/ghost-nuxt-newspaper/lib/getArticle.ts b/ghost-nuxt-newspaper/lib/getArticle.ts
+new file mode 100644
+index 0000000..ee44321
+--- /dev/null
++++ b/ghost-nuxt-newspaper/lib/getArticle.ts
+@@ -0,0 +1,33 @@
++import type { GhostClient } from './getIssue'
++import type { GhostPost } from '../types/issue'
++
++/** slug の形式が不正(400 にする) */
++export class ArticleSlugError extends Error {}
++
++/** 指定 slug の記事が Ghost に無い(404 にする) */
++export class ArticleNotFoundError extends Error {}
++
++// 文字(日本語を含む)・数字・ハイフン・アンダースコアだけを許可する。
++// Ghost の filter 構文(NQL)で意味を持つ , [ ] : + ' " などを入れさせないための制限。
++const SLUG_RE = /^[\p{L}\p{N}_-]{1,191}$/u
++
++export function isValidArticleSlug(slug: string): boolean {
++  return SLUG_RE.test(slug)
++}
++
++/**
++ * Ghost から記事を 1 件取得する。
++ * 公開済みの記事なら slug を問わず取得できる(下書きは Content API から返らない)。
++ */
++export async function getArticle(slug: string, ghost: GhostClient): Promise<GhostPost> {
++  if (!isValidArticleSlug(slug)) {
++    throw new ArticleSlugError(`Invalid article slug: "${slug}"`)
++  }
++
++  const posts = await ghost.getPostsBySlugs([slug])
++  const post = posts.find((p) => p.slug === slug)
++  if (!post) {
++    throw new ArticleNotFoundError(`Article "${slug}" not found`)
++  }
++  return post
++}
+diff --git a/ghost-nuxt-newspaper/pages/article/[slug].vue b/ghost-nuxt-newspaper/pages/article/[slug].vue
+new file mode 100644
+index 0000000..0a9129a
+--- /dev/null
++++ b/ghost-nuxt-newspaper/pages/article/[slug].vue
+@@ -0,0 +1,97 @@
++<script setup lang="ts">
++import type { GhostPost } from '~/types/issue'
++
++const route = useRoute()
++const slug = route.params.slug as string
++
++const { data: article, error } = await useFetch<GhostPost>(
++  `/api/article/${encodeURIComponent(slug)}`
++)
++
++if (error.value) {
++  throw createError({
++    statusCode: error.value.statusCode ?? 500,
++    statusMessage: error.value.statusMessage ?? 'Failed to load article'
++  })
++}
++
++useHead(() => ({
++  title: article.value ? `${article.value.title} | Ghost Newspaper` : 'Ghost Newspaper'
++}))
++</script>
++
++<template>
++  <div class="article-page">
++    <article v-if="article">
++      <figure v-if="article.feature_image" class="article-image-wrapper">
++        <img :src="article.feature_image" :alt="article.title" class="article-image" />
++      </figure>
++      <h1 class="article-title">{{ article.title }}</h1>
++      <div class="article-meta">
++        <time :datetime="article.published_at">{{ article.published_at.slice(0, 10) }}</time>
++        <span v-for="author in article.authors" :key="author.slug" class="author">
++          {{ author.name }}
++        </span>
++      </div>
++      <!-- 注意: Ghost の html をそのまま描画する。編集者のみが書く前提。
++           外部の寄稿者を受け入れる前にサニタイズが必要(README 参照)。 -->
++      <div class="article-body" v-html="article.html" />
++    </article>
++    <p class="back"><NuxtLink to="/">← トップへ戻る</NuxtLink></p>
++  </div>
++</template>
++
++<style scoped>
++.article-page {
++  max-width: 720px;
++  margin: 0 auto;
++  padding: 1.5rem 1rem 3rem;
++}
++.article-image-wrapper {
++  margin: 0 0 1.5rem;
++  overflow: hidden;
++  border-radius: 4px;
++}
++.article-image {
++  width: 100%;
++  height: auto;
++  display: block;
++}
++.article-title {
++  font-family: 'Noto Serif JP', serif;
++  font-size: 1.9rem;
++  line-height: 1.35;
++  margin: 0 0 0.75rem;
++  color: #1a1a1a;
++}
++.article-meta {
++  display: flex;
++  gap: 0.75rem;
++  font-size: 0.85rem;
++  color: #666;
++  margin-bottom: 1.5rem;
++}
++.author::before {
++  content: '✎ ';
++}
++.article-body {
++  line-height: 1.9;
++  color: #333;
++}
++.article-body :deep(p) {
++  margin: 0 0 1rem;
++}
++.article-body :deep(img) {
++  max-width: 100%;
++  height: auto;
++}
++.article-body :deep(h2),
++.article-body :deep(h3) {
++  font-family: 'Noto Serif JP', serif;
++  margin: 1.75rem 0 0.75rem;
++}
++.back {
++  margin-top: 2.5rem;
++  font-size: 0.9rem;
++}
++</style>
+diff --git a/ghost-nuxt-newspaper/server/api/article/[slug].get.ts b/ghost-nuxt-newspaper/server/api/article/[slug].get.ts
+new file mode 100644
+index 0000000..d1217f1
+--- /dev/null
++++ b/ghost-nuxt-newspaper/server/api/article/[slug].get.ts
+@@ -0,0 +1,38 @@
++import { getArticle, ArticleSlugError, ArticleNotFoundError } from '../../../lib/getArticle'
++import { createGhostClient } from '../../../lib/ghostClient'
++import { createMockGhostClient } from '../../../lib/mockGhostClient'
++import type { GhostClient } from '../../../lib/getIssue'
++
++// MOCK_GHOST=true の場合は合成データを返す(号 API と同じ)
++const useMock = process.env.MOCK_GHOST === 'true'
++
++// Ghost クライアントは最初のリクエスト時に作る。
++// 設定不足の例外をモジュール読み込み時ではなくリクエスト内で扱うため。
++let ghost: GhostClient | undefined
++function getGhost(): GhostClient {
++  if (!ghost) {
++    ghost = useMock
++      ? createMockGhostClient()
++      : createGhostClient({
++          url: useRuntimeConfig().ghostUrl,
++          contentApiKey: useRuntimeConfig().ghostContentApiKey
++        })
++  }
++  return ghost
++}
++
++export default defineEventHandler(async (event) => {
++  const slug = getRouterParam(event, 'slug') ?? ''
++
++  try {
++    return await getArticle(slug, getGhost())
++  } catch (err) {
++    if (err instanceof ArticleSlugError) {
++      throw createError({ statusCode: 400, statusMessage: 'Invalid article slug' })
++    }
++    if (err instanceof ArticleNotFoundError) {
++      throw createError({ statusCode: 404, statusMessage: `Article "${slug}" not found` })
++    }
++    throw err
++  }
++})
+diff --git a/ghost-nuxt-newspaper/server/api/webhook/ghost.post.test.ts b/ghost-nuxt-newspaper/server/api/webhook/ghost.post.test.ts
+index 6729146..6a2150a 100644
+--- a/ghost-nuxt-newspaper/server/api/webhook/ghost.post.test.ts
++++ b/ghost-nuxt-newspaper/server/api/webhook/ghost.post.test.ts
+@@ -1,5 +1,5 @@
+ import { describe, it, expect, vi, beforeEach } from 'vitest'
+-import webhookHandler, { verifyGhostSignature, extractPostPayload } from './ghost.post'
++import webhookHandler, { verifyGhostSignature, extractPostPayload, SIGNATURE_TOLERANCE_MS } from './ghost.post'
+ 
+ const mockRemoveItem = vi.fn()
+ const mockGetKeys = vi.fn()
+@@ -51,35 +51,58 @@ vi.mock('h3', async () => {
+ })
+ 
+ describe('verifyGhostSignature', () => {
+-  it('正しい署名を検証できる', () => {
+-    const secret = 'my-secret'
+-    const rawBody = '{"event":"post.published","post":{"current":{"slug":"test"}}}'
++  // 固定ベクトル: openssl で別途計算した値(実装と同じ式では作らない)
++  //   署名 = HMAC-SHA256(secret, rawBody + t)
++  //   printf '%s' "<rawBody><t>" | openssl dgst -sha256 -hmac "test-secret"
++  const secret = 'test-secret'
++  const rawBody = '{"event":"post.published","post":{"current":{"slug":"test"}}}'
++  const t = 1732539451946
++  const goodHash = 'cbf619601862394c8365958a793b1c8122f1905601d687f80c4842298cd3e33a'
++  const bodyOnlyHash = 'af1bea6a78c964beddccd33791361c4f22d2e3c7b44bf119b2cabb08705492b2'
++  const header = `sha256=${goodHash}, t=${t}`
++
++  it('Ghost現行方式(ボディ+t)の署名を検証できる', () => {
++    expect(verifyGhostSignature(rawBody, header, secret, t)).toBe(true)
++  })
+ 
+-    const { createHmac } = require('node:crypto')
+-    const hash = createHmac('sha256', secret).update(rawBody).digest('hex')
+-    const header = `sha256=${hash}, t=1234567890`
++  it('ボディ単体の署名(旧方式)は拒否する', () => {
++    expect(verifyGhostSignature(rawBody, `sha256=${bodyOnlyHash}, t=${t}`, secret, t)).toBe(false)
++  })
+ 
+-    expect(verifyGhostSignature(rawBody, header, secret)).toBe(true)
++  it('t を書き換えると拒否する', () => {
++    expect(verifyGhostSignature(rawBody, `sha256=${goodHash}, t=${t + 1}`, secret, t)).toBe(false)
+   })
+ 
+-  it('不正な署名を拒否する', () => {
+-    const secret = 'my-secret'
+-    const rawBody = '{"event":"post.published"}'
+-    const header = 'sha256=invalidhash, t=1234567890'
++  it('ボディを書き換えると拒否する', () => {
++    expect(verifyGhostSignature(rawBody + ' ', header, secret, t)).toBe(false)
++  })
+ 
+-    expect(verifyGhostSignature(rawBody, header, secret)).toBe(false)
++  it('許容範囲ちょうど(5分)は通る', () => {
++    expect(verifyGhostSignature(rawBody, header, secret, t + SIGNATURE_TOLERANCE_MS)).toBe(true)
+   })
+ 
+-  it('sha256= がないヘッダーを拒否する', () => {
+-    const secret = 'my-secret'
+-    const rawBody = '{"event":"post.published"}'
+-    const header = 't=1234567890'
++  it('5分より古いリクエストを拒否する(リプレイ対策)', () => {
++    expect(verifyGhostSignature(rawBody, header, secret, t + SIGNATURE_TOLERANCE_MS + 1)).toBe(false)
++  })
+ 
+-    expect(verifyGhostSignature(rawBody, header, secret)).toBe(false)
++  it('未来すぎるリクエストを拒否する', () => {
++    expect(verifyGhostSignature(rawBody, header, secret, t - SIGNATURE_TOLERANCE_MS - 1)).toBe(false)
++  })
++
++  it('t= がないヘッダーを拒否する', () => {
++    expect(verifyGhostSignature(rawBody, `sha256=${goodHash}`, secret, t)).toBe(false)
++  })
++
++  it('t が数字でないヘッダーを拒否する', () => {
++    expect(verifyGhostSignature(rawBody, `sha256=${goodHash}, t=abc`, secret, t)).toBe(false)
++  })
++
++  it('sha256= がないヘッダーを拒否する', () => {
++    expect(verifyGhostSignature(rawBody, `t=${t}`, secret, t)).toBe(false)
+   })
+ 
+   it('空のヘッダーを拒否する', () => {
+-    expect(verifyGhostSignature('body', '', 'secret')).toBe(false)
++    expect(verifyGhostSignature('body', '', 'secret', t)).toBe(false)
+   })
+ })
+ 
+@@ -231,8 +254,10 @@ describe('POST /api/webhook/ghost', () => {
+     }
+     const rawBody = JSON.stringify(body)
+ 
++    // ハンドラ経由のテスト: 現在時刻の t を使い、Ghost現行方式(ボディ+t)で署名する
+     const { createHmac } = require('node:crypto')
+-    const hash = createHmac('sha256', secret).update(rawBody).digest('hex')
++    const ts = String(Date.now())
++    const hash = createHmac('sha256', secret).update(rawBody + ts).digest('hex')
+ 
+     runtimeConfigValue = {
+       ghostWebhookSecret: secret,
+@@ -243,7 +268,7 @@ describe('POST /api/webhook/ghost', () => {
+     mockGetKeys.mockResolvedValue([])
+ 
+     const event = createMockEvent(body, {
+-      'x-ghost-signature': `sha256=${hash}, t=1234567890`
++      'x-ghost-signature': `sha256=${hash}, t=${ts}`
+     })
+ 
+     const result = await webhookHandler(event)
+diff --git a/ghost-nuxt-newspaper/server/api/webhook/ghost.post.ts b/ghost-nuxt-newspaper/server/api/webhook/ghost.post.ts
+index b54223f..9d6f072 100644
+--- a/ghost-nuxt-newspaper/server/api/webhook/ghost.post.ts
++++ b/ghost-nuxt-newspaper/server/api/webhook/ghost.post.ts
+@@ -13,7 +13,7 @@ import { useRuntimeConfig } from '#imports'
+  * GhostのWebhook署名ヘッダー形式:
+  *   x-ghost-signature: sha256=<hex_hmac_sha256>, t=<unix_timestamp>
+  *
+- * 署名対象は生のリクエストボディ(JSON文字列そのもの)。
++ * 署名対象は「生のリクエストボディ + t の値」(詳細は verifyGhostSignature)。
+  */
+ 
+ // デバッグモード: 受信したペイロードをそのままログ出力する
+@@ -117,24 +117,46 @@ export function extractPostPayload(bodyObj: Record<string, unknown>): { slug?: s
+   return null
+ }
+ 
++/** タイムスタンプの許容範囲(ミリ秒)。これより古い/新しいリクエストは拒否する */
++export const SIGNATURE_TOLERANCE_MS = 5 * 60 * 1000
++
+ /**
+  * GhostのWebhook署名を検証する
+  *
+- * @param rawBody     - 生のリクエストボディ(JSON文字列)
+- * @param header      - x-ghost-signature ヘッダーの値
+- * @param secret      - Webhookシークレット
+- * @returns 署名が正しければ true
++ * Ghostの現行方式:
++ *   ヘッダー: x-ghost-signature: sha256=<hex>, t=<unix時刻ミリ秒>
++ *   署名対象: 生のボディ + t の文字列(連結)
++ *   署名:     HMAC-SHA256(secret, rawBody + t) の16進数
++ *
++ * リプレイ対策として、t が現在時刻から5分以内であることも確認する。
++ *
++ * @param rawBody - 生のリクエストボディ(JSON文字列)
++ * @param header  - x-ghost-signature ヘッダーの値
++ * @param secret  - Webhookシークレット
++ * @param now     - 現在時刻(ミリ秒)。テスト用。省略時は Date.now()
++ * @returns 署名が正しく、かつ新しければ true
+  */
+-export function verifyGhostSignature(rawBody: string, header: string, secret: string): boolean {
+-  // 形式: "sha256=<hex>, t=<timestamp>"
++export function verifyGhostSignature(
++  rawBody: string,
++  header: string,
++  secret: string,
++  now: number = Date.now()
++): boolean {
+   const parts = header.split(',').map((s) => s.trim())
+   const hashPart = parts.find((p) => p.startsWith('sha256='))
+-  if (!hashPart) return false
++  const timePart = parts.find((p) => p.startsWith('t='))
++  if (!hashPart || !timePart) return false
+ 
+   const expectedHash = hashPart.slice('sha256='.length)
+-  if (!expectedHash) return false
++  const timestamp = timePart.slice('t='.length)
++  if (!expectedHash || !/^\d+$/.test(timestamp)) return false
++
++  // 鮮度チェック(古すぎ・未来すぎを拒否)
++  if (Math.abs(now - Number(timestamp)) > SIGNATURE_TOLERANCE_MS) return false
+ 
+-  const computed = createHmac('sha256', secret).update(rawBody).digest('hex')
++  const computed = createHmac('sha256', secret)
++    .update(rawBody + timestamp)
++    .digest('hex')
+ 
+   const a = Buffer.from(expectedHash)
+   const b = Buffer.from(computed)

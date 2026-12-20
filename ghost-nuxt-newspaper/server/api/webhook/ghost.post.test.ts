@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import webhookHandler, { verifyGhostSignature, extractPostPayload } from './ghost.post'
+import webhookHandler, { verifyGhostSignature, extractPostPayload, SIGNATURE_TOLERANCE_MS } from './ghost.post'
 
 const mockRemoveItem = vi.fn()
 const mockGetKeys = vi.fn()
@@ -51,35 +51,58 @@ vi.mock('h3', async () => {
 })
 
 describe('verifyGhostSignature', () => {
-  it('正しい署名を検証できる', () => {
-    const secret = 'my-secret'
-    const rawBody = '{"event":"post.published","post":{"current":{"slug":"test"}}}'
+  // 固定ベクトル: openssl で別途計算した値(実装と同じ式では作らない)
+  //   署名 = HMAC-SHA256(secret, rawBody + t)
+  //   printf '%s' "<rawBody><t>" | openssl dgst -sha256 -hmac "test-secret"
+  const secret = 'test-secret'
+  const rawBody = '{"event":"post.published","post":{"current":{"slug":"test"}}}'
+  const t = 1732539451946
+  const goodHash = 'cbf619601862394c8365958a793b1c8122f1905601d687f80c4842298cd3e33a'
+  const bodyOnlyHash = 'af1bea6a78c964beddccd33791361c4f22d2e3c7b44bf119b2cabb08705492b2'
+  const header = `sha256=${goodHash}, t=${t}`
 
-    const { createHmac } = require('node:crypto')
-    const hash = createHmac('sha256', secret).update(rawBody).digest('hex')
-    const header = `sha256=${hash}, t=1234567890`
-
-    expect(verifyGhostSignature(rawBody, header, secret)).toBe(true)
+  it('Ghost現行方式(ボディ+t)の署名を検証できる', () => {
+    expect(verifyGhostSignature(rawBody, header, secret, t)).toBe(true)
   })
 
-  it('不正な署名を拒否する', () => {
-    const secret = 'my-secret'
-    const rawBody = '{"event":"post.published"}'
-    const header = 'sha256=invalidhash, t=1234567890'
+  it('ボディ単体の署名(旧方式)は拒否する', () => {
+    expect(verifyGhostSignature(rawBody, `sha256=${bodyOnlyHash}, t=${t}`, secret, t)).toBe(false)
+  })
 
-    expect(verifyGhostSignature(rawBody, header, secret)).toBe(false)
+  it('t を書き換えると拒否する', () => {
+    expect(verifyGhostSignature(rawBody, `sha256=${goodHash}, t=${t + 1}`, secret, t)).toBe(false)
+  })
+
+  it('ボディを書き換えると拒否する', () => {
+    expect(verifyGhostSignature(rawBody + ' ', header, secret, t)).toBe(false)
+  })
+
+  it('許容範囲ちょうど(5分)は通る', () => {
+    expect(verifyGhostSignature(rawBody, header, secret, t + SIGNATURE_TOLERANCE_MS)).toBe(true)
+  })
+
+  it('5分より古いリクエストを拒否する(リプレイ対策)', () => {
+    expect(verifyGhostSignature(rawBody, header, secret, t + SIGNATURE_TOLERANCE_MS + 1)).toBe(false)
+  })
+
+  it('未来すぎるリクエストを拒否する', () => {
+    expect(verifyGhostSignature(rawBody, header, secret, t - SIGNATURE_TOLERANCE_MS - 1)).toBe(false)
+  })
+
+  it('t= がないヘッダーを拒否する', () => {
+    expect(verifyGhostSignature(rawBody, `sha256=${goodHash}`, secret, t)).toBe(false)
+  })
+
+  it('t が数字でないヘッダーを拒否する', () => {
+    expect(verifyGhostSignature(rawBody, `sha256=${goodHash}, t=abc`, secret, t)).toBe(false)
   })
 
   it('sha256= がないヘッダーを拒否する', () => {
-    const secret = 'my-secret'
-    const rawBody = '{"event":"post.published"}'
-    const header = 't=1234567890'
-
-    expect(verifyGhostSignature(rawBody, header, secret)).toBe(false)
+    expect(verifyGhostSignature(rawBody, `t=${t}`, secret, t)).toBe(false)
   })
 
   it('空のヘッダーを拒否する', () => {
-    expect(verifyGhostSignature('body', '', 'secret')).toBe(false)
+    expect(verifyGhostSignature('body', '', 'secret', t)).toBe(false)
   })
 })
 
@@ -231,8 +254,10 @@ describe('POST /api/webhook/ghost', () => {
     }
     const rawBody = JSON.stringify(body)
 
+    // ハンドラ経由のテスト: 現在時刻の t を使い、Ghost現行方式(ボディ+t)で署名する
     const { createHmac } = require('node:crypto')
-    const hash = createHmac('sha256', secret).update(rawBody).digest('hex')
+    const ts = String(Date.now())
+    const hash = createHmac('sha256', secret).update(rawBody + ts).digest('hex')
 
     runtimeConfigValue = {
       ghostWebhookSecret: secret,
@@ -243,7 +268,7 @@ describe('POST /api/webhook/ghost', () => {
     mockGetKeys.mockResolvedValue([])
 
     const event = createMockEvent(body, {
-      'x-ghost-signature': `sha256=${hash}, t=1234567890`
+      'x-ghost-signature': `sha256=${hash}, t=${ts}`
     })
 
     const result = await webhookHandler(event)
